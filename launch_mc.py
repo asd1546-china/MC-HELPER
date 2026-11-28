@@ -10,13 +10,16 @@ MC_RUN —— 用 minecraft_launcher_lib 启动 PCL2 实例的脚本
     并在最终命令里强制去重，保证优化参数一定生效。
 
 用法：
-  python launch_mc.py                      # 用顶部 INSTANCE 配置直接启动
+  python launch_mc.py                      # 用顶部 INSTANCE 配置直接启动（默认位置）
   python launch_mc.py --run               # 真正启动（覆盖 DRY_RUN）
   python launch_mc.py --dry               # 强制只打印命令不启动
   python launch_mc.py --select            # 弹出菜单，手动选实例
   python launch_mc.py -i 航空山谷          # 直接指定实例（--instance 简写 -i）
+  python launch_mc.py -d "G:\\other mc"   # 指定要扫描的 .minecraft 根目录（--dir 简写 -d）
   python launch_mc.py --xmx 6             # 手动指定最大内存 6GB（覆盖自动）
   python launch_mc.py --xms 4             # 手动指定初始内存 4GB
+
+提示：任意位置参数都可被 main.py 统一菜单调用（run_launcher）。
 """
 import os
 import sys
@@ -263,13 +266,15 @@ def detect_and_optimize(force_xmx=None, force_xms=None):
 
 
 # ======================= 游戏实例选择 =======================
-def list_instances():
+def list_instances(minecraft_dir=None):
     """
-    扫描 MINECRAFT_DIR/versions，返回「可直接启动」的实例名列表。
+    扫描指定 .minecraft 根目录下的 versions，返回「可直接启动」的实例名列表。
+    minecraft_dir 省略时回退到全局配置 MINECRAFT_DIR。
     判定标准：目录下存在与目录同名的 <实例名>.json（mll 才能构造启动命令）。
     PCL2 的「关联实例 / 服务器配置」没有版本 json，会被自动过滤掉。
     """
-    vdir = os.path.join(MINECRAFT_DIR, "versions")
+    base = minecraft_dir or MINECRAFT_DIR
+    vdir = os.path.join(base, "versions")
     if not os.path.isdir(vdir):
         return []
     out = []
@@ -282,12 +287,13 @@ def list_instances():
     return out
 
 
-def select_instance():
+def select_instance(minecraft_dir=None):
     """交互式选择实例：打印编号菜单，支持输入序号或直接打实例名，回车用默认。"""
-    instances = list_instances()
+    base = minecraft_dir or MINECRAFT_DIR
+    instances = list_instances(base)
     if not instances:
         raise SystemExit(
-            f"[错误] 在 {MINECRAFT_DIR}\\versions 下没找到任何可启动的实例"
+            f"[错误] 在 {base}\\versions 下没找到任何可启动的实例"
             f"（需要含 <实例名>.json）。"
         )
 
@@ -317,11 +323,12 @@ def select_instance():
 
 
 # ======================= 启动命令构造 =======================
-def build_command(instance, force_xmx=None, force_xms=None):
+def build_command(instance, minecraft_dir=None, force_xmx=None, force_xms=None):
+    base = minecraft_dir or MINECRAFT_DIR
     version = instance
-    ver_dir = os.path.join(MINECRAFT_DIR, "versions", version)
+    ver_dir = os.path.join(base, "versions", version)
     if not os.path.isdir(ver_dir):
-        raise SystemExit(f"[错误] 找不到版本目录：{ver_dir}\n请检查 MINECRAFT_DIR 与实例名。")
+        raise SystemExit(f"[错误] 找不到版本目录：{ver_dir}\n请检查该游戏位置与实例名。")
     game_dir = ver_dir  # PCL2 版本隔离目录（mods/config/saves 都在这里）
 
     java = JAVA_PATH if (JAVA_PATH and os.path.exists(JAVA_PATH)) else "java"
@@ -329,7 +336,7 @@ def build_command(instance, force_xmx=None, force_xms=None):
     # 1) 抽取原生库（.dll 等）到实例的 natives 目录，避免启动报缺库
     natives_dir = os.path.join(ver_dir, "natives")
     try:
-        mll.natives.extract_natives(version, MINECRAFT_DIR, natives_dir)
+        mll.natives.extract_natives(version, base, natives_dir)
         print(f"[OK] 原生库已就绪：{natives_dir}")
     except Exception as e:
         print(f"[警告] 抽取原生库时出现问题（通常可忽略）：{e}")
@@ -355,12 +362,80 @@ def build_command(instance, force_xmx=None, force_xms=None):
         )
 
     # 5) 生成完整启动命令
-    command = mll.command.get_minecraft_command(version, MINECRAFT_DIR, options)
+    command = mll.command.get_minecraft_command(version, base, options)
     # 强制去重 -Xmx/-Xms，确保我们的优化一定生效
     command = _enforce_single_heap(command, mem["xmx"], mem["xms"])
     # 去掉 -cp/-p 里重复的 jar，避免 NeoForge securejarhandler 抛 Duplicate key
     command = _dedupe_path_lists(command)
     return command, java, game_dir
+
+
+def run_launcher(minecraft_dir=None, instance=None, force_xmx=None, force_xms=None,
+                 dry=None, select=False):
+    """
+    统一启动入口：解析实例 -> 构造命令 -> （可选）启动。
+    CLI 与 main.py 共用。minecraft_dir 省略时用全局 MINECRAFT_DIR。
+    """
+    base = minecraft_dir or MINECRAFT_DIR
+    available = list_instances(base)
+
+    # 解析要启动的实例
+    if instance:
+        if instance not in available:
+            raise SystemExit(
+                f"[错误] 在 {base}\\versions 下找不到实例：{instance}\n"
+                f"可用实例：{', '.join(available) if available else '（无）'}"
+            )
+    elif select or not INSTANCE:
+        instance = select_instance(base)
+    else:
+        instance = INSTANCE
+
+    # 内存优先级：显式参数 > 全局 FORCE_* > 自动检测
+    fx = force_xmx if force_xmx is not None else FORCE_XMX_GB
+    fxs = force_xms if force_xms is not None else FORCE_XMS_GB
+
+    # dry 优先级：显式指定 > 全局 DRY_RUN
+    if dry is None:
+        dry = DRY_RUN
+
+    command, java, game_dir = build_command(instance, base, fx, fxs)
+
+    print("===== 启动命令 =====")
+    print(" ".join(command))
+    print("===================\n")
+
+    if dry:
+        print("[DRY_RUN] 未真正启动。使用启动菜单的「启动」或把 DRY_RUN 设为 False 即可进游戏。")
+        return
+
+    print("正在启动 Minecraft（实例：%s，位置：%s）..." % (instance, base))
+    try:
+        ret = subprocess.run(command, cwd=game_dir)
+    except OSError as e:
+        print("[启动失败] 无法运行 Java：%s" % e)
+        return
+
+    # 死后验尸：以前 Java 一退出就悄无声息，现在把退出码+时间落盘，
+    # 即使控制台窗口被关掉，也能查到它是自己走的还是被掐死的。
+    import datetime
+    print("\n===== Minecraft 已退出（退出码 %d）=====" % ret.returncode)
+    try:
+        log_dir = os.path.join(game_dir, "logs")
+        os.makedirs(log_dir, exist_ok=True)
+        with open(os.path.join(log_dir, "launcher_exit.log"), "a", encoding="utf-8") as f:
+            f.write("%s | %s | exit=%d\n" % (
+                datetime.datetime.now().isoformat(timespec="seconds"),
+                instance, ret.returncode))
+    except OSError:
+        pass
+    if ret.returncode != 0:
+        print("[!] 非正常退出！请依次查看：")
+        print("  1) %s\\crash-reports\\   （模组崩溃报告）" % game_dir)
+        print("  2) %s\\hs_err_pid*.log    （JVM 原生崩溃，窗口直接消失多半是它）" % game_dir)
+        print("  3) %s\\logs\\latest.log   （游戏日志尾部）" % game_dir)
+    else:
+        print("（正常退出）")
 
 
 def _print_memory_report(mem, jvm_args):
@@ -385,7 +460,7 @@ def _print_memory_report(mem, jvm_args):
 
 
 # ======================= 入口 =======================
-def main_minecraftlauncher():
+def main_minecraftlauncher(argv=None):
     parser = argparse.ArgumentParser(description="MC_RUN 启动器（含自动内存优化 + 实例选择）")
     parser.add_argument("--run", action="store_true", help="真正启动游戏（否则只打印命令）")
     parser.add_argument("--dry", action="store_true", help="强制只打印命令不启动")
@@ -394,25 +469,9 @@ def main_minecraftlauncher():
     parser.add_argument("--instance", "-i", default=None,
                         help="指定实例名（如 航空山谷）；省略且未配置默认实例则交互选择")
     parser.add_argument("--select", "-s", action="store_true", help="强制弹出实例选择菜单")
-    args = parser.parse_args()
-
-    # 解析要启动的实例
-    available = list_instances()
-    if args.instance:
-        instance = args.instance
-        if instance not in available:
-            raise SystemExit(
-                f"[错误] 找不到实例：{instance}\n"
-                f"可用实例：{', '.join(available) if available else '（无）'}"
-            )
-    elif args.select or not INSTANCE:
-        instance = select_instance()
-    else:
-        instance = INSTANCE
-
-    # 优先级：命令行 --xmx > 配置 FORCE_XMX_GB > 自动检测
-    force_xmx = args.xmx if args.xmx is not None else FORCE_XMX_GB
-    force_xms = args.xms if args.xms is not None else FORCE_XMS_GB
+    parser.add_argument("--dir", "-d", default=None,
+                        help="指定要扫描的 .minecraft 根目录（含 versions 子目录），覆盖默认位置")
+    args = parser.parse_args(argv)
 
     dry = DRY_RUN
     if args.run:
@@ -420,20 +479,14 @@ def main_minecraftlauncher():
     if args.dry:
         dry = True
 
-    command, java, game_dir = build_command(instance, force_xmx, force_xms)
-
-    print("===== 启动命令（节选关键段）=====")
-    # 完整命令可能很长，这里完整打印
-    print(" ".join(command))
-    print("==================================\n")
-
-    if dry:
-        print("[DRY_RUN] 未真正启动。加 --run 参数即可进游戏（或把脚本顶部 DRY_RUN 设为 False 让默认直接启动）。")
-        return
-
-    print("正在启动 Minecraft（实例：%s）..." % instance)
-    # cwd 设为实例目录，日志等会落在实例文件夹里（与 PCL2 行为一致）
-    subprocess.run(command, cwd=game_dir)
+    run_launcher(
+        minecraft_dir=args.dir,
+        instance=args.instance,
+        force_xmx=args.xmx,
+        force_xms=args.xms,
+        dry=dry,
+        select=args.select,
+    )
 
 
 if __name__ == "__main__":
