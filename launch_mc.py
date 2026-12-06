@@ -22,6 +22,7 @@ MC_RUN —— 用 minecraft_launcher_lib 启动 PCL2 实例的脚本
 提示：任意位置参数都可被 main.py 统一菜单调用（run_launcher）。
 """
 import os
+import re
 import sys
 import argparse
 import subprocess
@@ -31,14 +32,69 @@ PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(PROJECT_DIR, "MC_RUN/lib"))
 
 import minecraft_launcher_lib as mll
+import java_manager
 
 # ======================= 配置区（按需修改）=======================
-MINECRAFT_DIR = r"G:\new word"          # PCL2 的 .minecraft 根目录
+# MINECRAFT_DIR: 留 None = 自动在候选位置里找含实例的 .minecraft 根目录；
+# 也可直接填绝对路径强制指定，例如 r"E:\桌面资料\Python\.minecraft"。
+# 还可用环境变量 MC_HELPER_DIR 临时覆盖（优先级最高）。
+MINECRAFT_DIR = None
 INSTANCE      = "航空山谷"               # PCL2 实例名（同时就是版本 id）
+
+# 自动发现时按顺序检查这些位置（第一个含有效实例的胜出）
+_DIR_CANDIDATES = [
+    os.environ.get("MC_HELPER_DIR", ""),
+    r"E:\桌面资料\Python\.minecraft",
+    r"F:\.minecraft",
+    r"G:\new word",
+    os.path.join(PROJECT_DIR, ".minecraft"),
+]
+
+
+def _has_instances(path):
+    """目录是否是可用的 .minecraft 根：versions/ 下至少有一个 <名>/<名>.json"""
+    vdir = os.path.join(path, "versions")
+    if not os.path.isdir(vdir):
+        return False
+    for name in os.listdir(vdir):
+        full = os.path.join(vdir, name)
+        if os.path.isdir(full) and os.path.isfile(os.path.join(full, name + ".json")):
+            return True
+    return False
+
+
+def discover_minecraft_dir():
+    """解析最终游戏目录：显式配置 > 环境变量 > 候选自动发现。"""
+    if MINECRAFT_DIR:
+        return MINECRAFT_DIR
+    for candidate in _DIR_CANDIDATES:
+        if candidate and _has_instances(candidate):
+            return candidate
+    # 全都没找到：返回首选候选，让报错信息指向明确位置
+    for candidate in _DIR_CANDIDATES:
+        if candidate:
+            return candidate
+    return ""
+
+
+# 模块级解析一次，后续所有函数共用
+MINECRAFT_DIR = discover_minecraft_dir()
 GAME_DIR      = os.path.join(MINECRAFT_DIR, "versions", INSTANCE)  # PCL2 版本隔离目录
 
-# Java 路径：NeoForge 1.21.1 需要 Java 21。留空 "" 则使用 PATH 里的 java
-JAVA_PATH     = r"C:\Program Files\BellSoft\LibericaJDK-21\bin\java.exe"
+# Java：留 None = 自动检测（JAVA_HOME / PATH / 常见安装目录 / 工程内 runtime/java）
+# 也可填绝对路径强制指定，例如 r"C:\Program Files\BellSoft\LibericaJDK-21\bin\java.exe"
+JAVA_PATH          = None
+AUTO_DOWNLOAD_JAVA = True   # 检测不到或版本不符时自动下载到工程 runtime/java
+
+# 启动日志：默认静默，只保留错误提示和实例选择菜单
+SILENT_LAUNCH  = True
+VERBOSE_LAUNCH = False      # CLI 加 --verbose 可临时打开，便于排错
+
+
+def _log(*args, **kwargs):
+    """启动过程的信息输出；静默模式下不打印。错误提示直接 print，不走这里。"""
+    if VERBOSE_LAUNCH or not SILENT_LAUNCH:
+        print(*args, **kwargs)
 
 USERNAME      = "Steve"                 # 离线模式显示名（进游戏后可在设置改）
 DRY_RUN       = False                    # True=只打印命令不进游戏；False=直接启动游戏
@@ -292,10 +348,9 @@ def select_instance(minecraft_dir=None):
     base = minecraft_dir or MINECRAFT_DIR
     instances = list_instances(base)
     if not instances:
-        raise SystemExit(
-            f"[错误] 在 {base}\\versions 下没找到任何可启动的实例"
-            f"（需要含 <实例名>.json）。"
-        )
+        print(f"[错误] 在 {base}\\versions 下没找到任何可启动的实例"
+              f"（需要含 <实例名>.json）。")
+        return None
 
     print("\n请选择要启动的游戏实例：")
     for i, name in enumerate(instances, 1):
@@ -323,6 +378,30 @@ def select_instance(minecraft_dir=None):
 
 
 # ======================= 启动命令构造 =======================
+def _required_java_major(version, base):
+    """从 version.json 读取所需 Java 主版本；缺失时按 MC 版本推断。"""
+    import json
+    meta = os.path.join(base, "versions", version, version + ".json")
+    try:
+        with open(meta, encoding="utf-8") as f:
+            data = json.load(f)
+        major = (data.get("javaVersion") or {}).get("majorVersion")
+        if major:
+            return int(major)
+    except Exception:
+        pass
+
+    # 兜底推断：1.21+ -> 21，1.17~1.20 -> 17，更老 -> 8
+    match = re.match(r"(\d+)\.(\d+)", version)
+    if match:
+        minor = int(match.group(2))
+        if minor >= 21:
+            return 21
+        if minor >= 17:
+            return 17
+    return 21
+
+
 def build_command(instance, minecraft_dir=None, force_xmx=None, force_xms=None):
     base = minecraft_dir or MINECRAFT_DIR
     version = instance
@@ -331,15 +410,25 @@ def build_command(instance, minecraft_dir=None, force_xmx=None, force_xms=None):
         raise SystemExit(f"[错误] 找不到版本目录：{ver_dir}\n请检查该游戏位置与实例名。")
     game_dir = ver_dir  # PCL2 版本隔离目录（mods/config/saves 都在这里）
 
-    java = JAVA_PATH if (JAVA_PATH and os.path.exists(JAVA_PATH)) else "java"
+    required_java = _required_java_major(version, base)
+    java = java_manager.ensure_java(
+        required_major=required_java,
+        explicit_path=JAVA_PATH,
+        auto_download=AUTO_DOWNLOAD_JAVA,
+    )
+    if not java:
+        raise SystemExit(
+            "[错误] 未找到可用的 Java %d，且自动下载失败。\n"
+            "可手动运行：python java_manager.py --download %d" % (required_java, required_java)
+        )
 
     # 1) 抽取原生库（.dll 等）到实例的 natives 目录，避免启动报缺库
     natives_dir = os.path.join(ver_dir, "natives")
     try:
         mll.natives.extract_natives(version, base, natives_dir)
-        print(f"[OK] 原生库已就绪：{natives_dir}")
+        _log(f"[OK] 原生库已就绪：{natives_dir}")
     except Exception as e:
-        print(f"[警告] 抽取原生库时出现问题（通常可忽略）：{e}")
+        _log(f"[警告] 抽取原生库时出现问题（通常可忽略）：{e}")
 
     # 2) 自动内存检测 + 优化
     jvm_args, mem = detect_and_optimize(force_xmx, force_xms)
@@ -388,6 +477,8 @@ def run_launcher(minecraft_dir=None, instance=None, force_xmx=None, force_xms=No
             )
     elif select or not INSTANCE:
         instance = select_instance(base)
+        if not instance:
+            return
     else:
         instance = INSTANCE
 
@@ -401,15 +492,15 @@ def run_launcher(minecraft_dir=None, instance=None, force_xmx=None, force_xms=No
 
     command, java, game_dir = build_command(instance, base, fx, fxs)
 
-    print("===== 启动命令 =====")
-    print(" ".join(command))
-    print("===================\n")
+    _log("===== 启动命令 =====")
+    _log(" ".join(command))
+    _log("===================\n")
 
     if dry:
-        print("[DRY_RUN] 未真正启动。使用启动菜单的「启动」或把 DRY_RUN 设为 False 即可进游戏。")
+        _log("[DRY_RUN] 未真正启动。使用启动菜单的「启动」或把 DRY_RUN 设为 False 即可进游戏。")
         return
 
-    print("正在启动 Minecraft（实例：%s，位置：%s）..." % (instance, base))
+    _log("正在启动 Minecraft（实例：%s，位置：%s）..." % (instance, base))
     try:
         ret = subprocess.run(command, cwd=game_dir)
     except OSError as e:
@@ -419,7 +510,7 @@ def run_launcher(minecraft_dir=None, instance=None, force_xmx=None, force_xms=No
     # 死后验尸：以前 Java 一退出就悄无声息，现在把退出码+时间落盘，
     # 即使控制台窗口被关掉，也能查到它是自己走的还是被掐死的。
     import datetime
-    print("\n===== Minecraft 已退出（退出码 %d）=====" % ret.returncode)
+    _log("\n===== Minecraft 已退出（退出码 %d）=====" % ret.returncode)
     try:
         log_dir = os.path.join(game_dir, "logs")
         os.makedirs(log_dir, exist_ok=True)
@@ -440,27 +531,28 @@ def run_launcher(minecraft_dir=None, instance=None, force_xmx=None, force_xms=No
 
 def _print_memory_report(mem, jvm_args):
     line = "=" * 52
-    print(line)
-    print("  自动内存检测 + JVM 优化报告")
-    print(line)
+    _log(line)
+    _log("  自动内存检测 + JVM 优化报告")
+    _log(line)
     if mem["total_gb"] > 0:
-        print(f"  物理内存总量 : {mem['total_gb']:.1f} GB")
-        print(f"  当前可用内存 : {mem['avail_gb']:.1f} GB")
+        _log(f"  物理内存总量 : {mem['total_gb']:.1f} GB")
+        _log(f"  当前可用内存 : {mem['avail_gb']:.1f} GB")
     else:
-        print("  （无法读取系统内存，使用保守默认）")
-    print(f"  CPU 逻辑核心 : {mem['cores']}")
-    print(f"  整合包模式   : {'是 (modded)' if MODDED else '否 (原版)'}")
-    print(f"  >>> 分配 -Xmx {mem['xmx']:.1f} GB  -Xms {mem['xms']:.1f} GB  {mem['note']}")
-    print(f"      原因：{mem.get('reason', '')}")
-    print("-" * 52)
-    print("  JVM 优化参数:")
+        _log("  （无法读取系统内存，使用保守默认）")
+    _log(f"  CPU 逻辑核心 : {mem['cores']}")
+    _log(f"  整合包模式   : {'是 (modded)' if MODDED else '否 (原版)'}")
+    _log(f"  >>> 分配 -Xmx {mem['xmx']:.1f} GB  -Xms {mem['xms']:.1f} GB  {mem['note']}")
+    _log(f"      原因：{mem.get('reason', '')}")
+    _log("-" * 52)
+    _log("  JVM 优化参数:")
     for a in jvm_args:
-        print(f"    {a}")
-    print(line + "\n")
+        _log(f"    {a}")
+    _log(line + "\n")
 
 
 # ======================= 入口 =======================
 def main_minecraftlauncher(argv=None):
+    global VERBOSE_LAUNCH
     parser = argparse.ArgumentParser(description="MC_RUN 启动器（含自动内存优化 + 实例选择）")
     parser.add_argument("--run", action="store_true", help="真正启动游戏（否则只打印命令）")
     parser.add_argument("--dry", action="store_true", help="强制只打印命令不启动")
@@ -471,7 +563,11 @@ def main_minecraftlauncher(argv=None):
     parser.add_argument("--select", "-s", action="store_true", help="强制弹出实例选择菜单")
     parser.add_argument("--dir", "-d", default=None,
                         help="指定要扫描的 .minecraft 根目录（含 versions 子目录），覆盖默认位置")
+    parser.add_argument("--verbose", action="store_true",
+                        help="显示启动命令/内存报告等日志（默认静默）")
     args = parser.parse_args(argv)
+
+    VERBOSE_LAUNCH = args.verbose
 
     dry = DRY_RUN
     if args.run:

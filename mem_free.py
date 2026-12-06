@@ -181,7 +181,7 @@ def setup_logging(quiet: bool = False) -> None:
     if log.handlers:
         return
     log.setLevel(logging.INFO)
-    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%H:%M:%S")
+    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%Y-%m-%d %H:%M:%S")
     os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
     file_h = RotatingFileHandler(LOG_PATH, maxBytes=1024 * 1024,
                                  backupCount=3, encoding="utf-8")
@@ -419,10 +419,15 @@ def main(argv: list[str] | None = None) -> int:
             deep = args.deep or bool(cfg.get("deep_clean", False))
             stat = memory_status()
             now = time.time()
-            if stat.dwMemoryLoad > threshold and now - last_clean >= cooldown:
-                log.info("内存占用 %d%% > 阈值 %d%%，开始释放 🧹", stat.dwMemoryLoad, threshold)
-                clean_once(cfg, args.dry_run, deep)
-                last_clean = now
+            if stat.dwMemoryLoad > threshold:
+                elapsed = now - last_clean
+                if elapsed >= cooldown:
+                    log.info("内存占用 %d%% > 阈值 %d%%，开始释放 🧹", stat.dwMemoryLoad, threshold)
+                    clean_once(cfg, args.dry_run, deep)
+                    last_clean = now
+                else:
+                    log.info("内存 %d%% > 阈值 %d%%，冷却中（还需 %d 秒）⏳",
+                             stat.dwMemoryLoad, threshold, int(cooldown - elapsed) + 1)
             else:
                 log.info("内存 %d%%（阈值 %d%%），无需动手 💤", stat.dwMemoryLoad, threshold)
             time.sleep(max(5, interval))
